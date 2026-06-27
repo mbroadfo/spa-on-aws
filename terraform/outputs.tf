@@ -1,0 +1,39 @@
+output "api_url" {
+  description = "Lambda API Gateway base URL — set as VITE_API_URL GitHub Variable"
+  value       = aws_apigatewayv2_stage.default.invoke_url
+}
+
+output "cloudfront_distribution_id" {
+  description = "CloudFront distribution ID — set as CLOUDFRONT_DIST_ID GitHub Variable"
+  value       = aws_cloudfront_distribution.spa.id
+}
+
+output "cloudfront_domain" {
+  description = "CloudFront-assigned domain (before custom domain is live)"
+  value       = "https://${aws_cloudfront_distribution.spa.domain_name}"
+}
+
+output "custom_domain_url" {
+  description = "Final app URL — live once Cloudflare CNAME is propagated"
+  value       = "https://${var.custom_domain}"
+}
+
+output "s3_bucket" {
+  value = aws_s3_bucket.spa.id
+}
+
+output "lambda_function_name" {
+  value = aws_lambda_function.api.function_name
+}
+
+# ── ACM DNS validation — add to Cloudflare with acm-validate.sh ──────────────
+
+output "acm_validation_cname_name" {
+  description = "CNAME record name to add to your DNS provider for ACM validation"
+  value       = tolist(aws_acm_certificate.spa.domain_validation_options)[0].resource_record_name
+}
+
+output "acm_validation_cname_value" {
+  description = "CNAME record value to add to your DNS provider for ACM validation"
+  value       = tolist(aws_acm_certificate.spa.domain_validation_options)[0].resource_record_value
+}

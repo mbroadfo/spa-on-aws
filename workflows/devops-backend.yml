@@ -1,0 +1,59 @@
+name: "DevOps: Backend"
+# Packages and deploys the Python Lambda function.
+# Delete this workflow if your SPA has no backend API.
+#
+# Required GitHub Secrets:
+#   DEPLOY_AWS_ACCESS_KEY_ID     — IAM user with Lambda update permissions
+#   DEPLOY_AWS_SECRET_ACCESS_KEY
+#
+# The Lambda function name is read from TF outputs and stored as a GitHub
+# Variable LAMBDA_FUNCTION_NAME by devops-infra.yml. If you haven't run
+# infra yet, set it manually in repo Settings → Variables.
+#
+# Customize:
+#   - Change `paths` to match your backend directory
+#   - If using Node.js: replace pip/zip steps with npm ci && npm run build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'backend/**'
+  workflow_dispatch:
+
+concurrency:
+  group: devops-backend
+  cancel-in-progress: true
+
+env:
+  AWS_DEFAULT_REGION: us-west-2
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      AWS_ACCESS_KEY_ID:     ${{ secrets.DEPLOY_AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.DEPLOY_AWS_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Lambda package
+        working-directory: backend
+        run: |
+          pip install -r requirements.txt -t package/ -q
+          cp handler.py package/
+          cd package && zip -r ../lambda.zip . -x "*.pyc" -x "*__pycache__*"
+          rm -rf ../package/
+
+      - name: Deploy to Lambda
+        working-directory: backend
+        run: |
+          FUNCTION=${{ vars.LAMBDA_FUNCTION_NAME }}
+          aws lambda update-function-code \
+            --function-name "$FUNCTION" \
+            --zip-file fileb://lambda.zip
+          aws lambda wait function-updated \
+            --function-name "$FUNCTION"
+          aws lambda publish-version \
+            --function-name "$FUNCTION" \
+            --description "Deployed from ${{ github.sha }}"

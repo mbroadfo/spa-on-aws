@@ -1,0 +1,64 @@
+name: "DevOps: Frontend"
+# Builds the React/Vite SPA and deploys to S3 + CloudFront.
+#
+# Required GitHub Secrets:
+#   DEPLOY_AWS_ACCESS_KEY_ID     — IAM user with S3 + CloudFront permissions
+#   DEPLOY_AWS_SECRET_ACCESS_KEY
+#   S3_BUCKET                    — S3 bucket name (matches TF_VAR_bucket_name)
+#
+# Required GitHub Variables (auto-set by devops-infra.yml on first infra apply):
+#   VITE_API_URL       — API Gateway base URL (or external API, or leave empty)
+#   CLOUDFRONT_DIST_ID — CloudFront distribution ID
+#
+# Customize:
+#   - Change `paths` to match your frontend directory
+#   - Change `working-directory` in build steps to match
+#   - Add extra `env:` build args if your app needs more VITE_* variables
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'frontend/**'
+  workflow_dispatch:
+
+concurrency:
+  group: devops-frontend
+  cancel-in-progress: true
+
+env:
+  AWS_DEFAULT_REGION: us-west-2
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      AWS_ACCESS_KEY_ID:     ${{ secrets.DEPLOY_AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.DEPLOY_AWS_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install and build
+        working-directory: frontend
+        run: npm ci && npm run build
+        env:
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
+
+      - name: Sync to S3
+        run: |
+          aws s3 sync frontend/dist/ \
+            s3://${{ secrets.S3_BUCKET }}/ \
+            --delete \
+            --cache-control "public,max-age=300"
+
+      - name: Invalidate CloudFront cache
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id ${{ vars.CLOUDFRONT_DIST_ID }} \
+            --paths "/*"

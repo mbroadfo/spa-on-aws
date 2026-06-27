@@ -1,0 +1,7 @@
+config.env
+*.tfstate
+*.tfstate.*
+.terraform/
+terraform/.terraform/
+terraform/terraform.tfstate*
+**/.DS_Store
