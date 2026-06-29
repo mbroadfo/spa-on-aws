@@ -1,12 +1,12 @@
 # Optional — delete this file if your SPA has no backend Lambda API.
-# If removed, also delete lambda.tf and remove the api_url output.
+# When removing: also delete lambda.tf. outputs.tf uses try() so no edits needed there.
 
 resource "aws_apigatewayv2_api" "api" {
   name          = local.app
   protocol_type = "HTTP"
 
   cors_configuration {
-    allow_origins = ["*"]
+    allow_origins = ["https://${var.custom_domain}"]
     allow_methods = ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
     allow_headers = ["Content-Type", "Authorization"]
     max_age       = 300
@@ -22,9 +22,16 @@ resource "aws_apigatewayv2_integration" "lambda" {
   payload_format_version = "2.0"
 }
 
+# Route all paths including root / to Lambda
 resource "aws_apigatewayv2_route" "proxy" {
   api_id    = aws_apigatewayv2_api.api.id
   route_key = "ANY /{proxy+}"
+  target    = "integrations/${aws_apigatewayv2_integration.lambda.id}"
+}
+
+resource "aws_apigatewayv2_route" "root" {
+  api_id    = aws_apigatewayv2_api.api.id
+  route_key = "ANY /"
   target    = "integrations/${aws_apigatewayv2_integration.lambda.id}"
 }
 

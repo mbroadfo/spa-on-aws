@@ -1,7 +1,10 @@
-config.env
 *.tfstate
 *.tfstate.*
 .terraform/
 terraform/.terraform/
 terraform/terraform.tfstate*
+backend/package/
+backend/lambda.zip
+frontend/node_modules/
+frontend/dist/
 **/.DS_Store

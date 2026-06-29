@@ -5,6 +5,7 @@ name: "DevOps: Backend"
 # Required GitHub Secrets:
 #   DEPLOY_AWS_ACCESS_KEY_ID     — IAM user with Lambda update permissions
 #   DEPLOY_AWS_SECRET_ACCESS_KEY
+#   AWS_DEFAULT_REGION           — e.g. us-west-2
 #
 # The Lambda function name is read from TF outputs and stored as a GitHub
 # Variable LAMBDA_FUNCTION_NAME by devops-infra.yml. If you haven't run
@@ -26,7 +27,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  AWS_DEFAULT_REGION: us-west-2
+  AWS_DEFAULT_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
 
 jobs:
   deploy:
@@ -43,7 +44,7 @@ jobs:
           pip install -r requirements.txt -t package/ -q
           cp handler.py package/
           cd package && zip -r ../lambda.zip . -x "*.pyc" -x "*__pycache__*"
-          rm -rf ../package/
+          rm -rf package/
 
       - name: Deploy to Lambda
         working-directory: backend
@@ -54,6 +55,3 @@ jobs:
             --zip-file fileb://lambda.zip
           aws lambda wait function-updated \
             --function-name "$FUNCTION"
-          aws lambda publish-version \
-            --function-name "$FUNCTION" \
-            --description "Deployed from ${{ github.sha }}"

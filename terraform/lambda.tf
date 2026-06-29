@@ -59,7 +59,9 @@ resource "aws_lambda_function" "api" {
   runtime          = var.lambda_runtime
   timeout          = var.lambda_timeout
   memory_size      = var.lambda_memory_mb
-  source_code_hash = filebase64sha256("${path.module}/${var.lambda_zip_path}")
+  # try() allows terraform plan before the zip is built locally.
+  # CI always builds the zip before terraform init, so apply never sees null.
+  source_code_hash = try(filebase64sha256("${path.module}/${var.lambda_zip_path}"), null)
 
   environment {
     variables = {

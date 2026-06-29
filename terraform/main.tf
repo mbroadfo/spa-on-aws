@@ -7,8 +7,8 @@ terraform {
     }
   }
 
-  # Remote state — bootstrap.sh creates the bucket before first apply.
-  # Partial backend config: bucket/key/region are passed at init time by devops-infra.yml.
+  # Remote state — bootstrap.sh creates the bucket + DynamoDB lock table before first apply.
+  # Partial backend config: all values passed at init time by devops-infra.yml.
   backend "s3" {}
 }
 

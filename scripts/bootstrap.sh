@@ -3,9 +3,10 @@
 #
 # What this does:
 #   1. Creates S3 bucket for Terraform state
-#   2. Creates IAM user: {app}-terraform  (AdministratorAccess)
-#   3. Creates IAM user: {app}-ci         (scoped: S3 + CF + Lambda + SSM)
-#   4. Sets ALL required GitHub Secrets via gh CLI
+#   2. Creates DynamoDB table for Terraform state locking
+#   3. Creates IAM user: {app}-terraform  (AdministratorAccess)
+#   4. Creates IAM user: {app}-ci         (scoped: S3 + CF + Lambda + SSM)
+#   5. Sets ALL required GitHub Secrets via gh CLI
 #
 # After this runs, push to trigger devops-infra.yml — it handles everything else
 # (Terraform apply, ACM validation, Cloudflare DNS, SSM secrets).
@@ -31,7 +32,6 @@
 # Prerequisites:
 #   - aws CLI configured with an admin profile (default or AWS_PROFILE set)
 #   - gh CLI installed (used to set GitHub Secrets)
-#   - python3 in PATH (used to parse AWS CLI JSON output)
 
 set -euo pipefail
 
@@ -109,6 +109,7 @@ _ask GITHUB_REPO    "GitHub repo (org/repo-name)"
 _ask_secret GH_TOKEN   "GitHub token (Secrets:write + Variables:write)"
 
 TF_BUCKET="${APP}-tf-state"
+TF_LOCK_TABLE="${APP}-tf-lock"
 TF_USER="${APP}-terraform"
 CI_USER="${APP}-ci"
 
@@ -117,7 +118,7 @@ echo "--- Config summary ---"
 echo "App:         $APP"
 echo "Domain:      $DOMAIN"
 echo "S3 bucket:   $S3_BUCKET"
-echo "TF state:    $TF_BUCKET"
+echo "TF state:    $TF_BUCKET (S3) + $TF_LOCK_TABLE (DynamoDB)"
 echo "SSM path:    $SSM_PATH"
 echo "Environment: $ENVIRONMENT"
 echo "Region:      $AWS_REGION"
@@ -130,7 +131,7 @@ read -rp "Proceed? [y/N]: " confirm
 # ── 1. Terraform state bucket ─────────────────────────────────────────────────
 
 echo ""
-echo "[1/4] Terraform state bucket: $TF_BUCKET"
+echo "[1/5] Terraform state bucket: $TF_BUCKET"
 if aws s3api head-bucket --bucket "$TF_BUCKET" 2>/dev/null; then
   echo "      Already exists — skipping"
 else
@@ -145,12 +146,29 @@ else
   echo "      Created with versioning enabled"
 fi
 
-# ── 2. Terraform IAM user ─────────────────────────────────────────────────────
+# ── 2. DynamoDB state lock table ──────────────────────────────────────────────
 
 echo ""
-echo "[2/4] IAM user: $TF_USER (AdministratorAccess)"
+echo "[2/5] DynamoDB lock table: $TF_LOCK_TABLE"
+if aws dynamodb describe-table --table-name "$TF_LOCK_TABLE" --region "$AWS_REGION" &>/dev/null; then
+  echo "      Already exists — skipping"
+else
+  aws dynamodb create-table \
+    --table-name "$TF_LOCK_TABLE" \
+    --attribute-definitions AttributeName=LockID,AttributeType=S \
+    --key-schema AttributeName=LockID,KeyType=HASH \
+    --billing-mode PAY_PER_REQUEST \
+    --region "$AWS_REGION" &>/dev/null
+  aws dynamodb wait table-exists --table-name "$TF_LOCK_TABLE" --region "$AWS_REGION"
+  echo "      Created (PAY_PER_REQUEST billing)"
+fi
+
+# ── 3. Terraform IAM user ─────────────────────────────────────────────────────
+
+echo ""
+echo "[3/5] IAM user: $TF_USER (AdministratorAccess)"
 if aws iam get-user --user-name "$TF_USER" &>/dev/null; then
-  echo "      Already exists — generating new access key"
+  echo "      Already exists"
 else
   aws iam create-user --user-name "$TF_USER" \
     --tags Key=Project,Value="$APP" Key=ManagedBy,Value=bootstrap &>/dev/null
@@ -158,72 +176,92 @@ else
     --user-name "$TF_USER" \
     --policy-arn arn:aws:iam::aws:policy/AdministratorAccess
 fi
-TF_KEYS=$(aws iam create-access-key --user-name "$TF_USER")
-TF_KEY_ID=$(echo "$TF_KEYS" | python3 -c "import sys,json; print(json.load(sys.stdin)['AccessKey']['AccessKeyId'])")
-TF_SECRET=$(echo "$TF_KEYS"  | python3 -c "import sys,json; print(json.load(sys.stdin)['AccessKey']['SecretAccessKey'])")
+# Delete existing keys before creating (IAM limit: 2 keys per user)
+for key_id in $(aws iam list-access-keys --user-name "$TF_USER" \
+    --query 'AccessKeyMetadata[].AccessKeyId' --output text); do
+  aws iam delete-access-key --user-name "$TF_USER" --access-key-id "$key_id"
+done
+read -r TF_KEY_ID TF_SECRET < <(
+  aws iam create-access-key --user-name "$TF_USER" \
+    --query '[AccessKey.AccessKeyId, AccessKey.SecretAccessKey]' \
+    --output text
+)
+echo "      New access key created: $TF_KEY_ID"
 
-# ── 3. CI IAM user ────────────────────────────────────────────────────────────
+# ── 4. CI IAM user ────────────────────────────────────────────────────────────
 
 echo ""
-echo "[3/4] IAM user: $CI_USER (scoped CI policy)"
+echo "[4/5] IAM user: $CI_USER (scoped CI policy)"
 
-CI_POLICY=$(python3 -c "
-import json, sys
+CI_POLICY=$(python3 - <<PYEOF
+import json, os
+s3   = os.environ['S3_BUCKET']
+tf   = os.environ['TF_BUCKET']
+reg  = os.environ['AWS_REGION']
+acc  = os.environ['AWS_ACCOUNT_ID']
+app  = os.environ['APP']
+ssm  = os.environ['SSM_PATH']
 print(json.dumps({
   'Version': '2012-10-17',
   'Statement': [
     {
-      'Sid': 'S3Assets',
-      'Effect': 'Allow',
+      'Sid': 'S3Assets', 'Effect': 'Allow',
       'Action': ['s3:PutObject','s3:GetObject','s3:DeleteObject','s3:ListBucket'],
-      'Resource': [
-        'arn:aws:s3:::${S3_BUCKET}',
-        'arn:aws:s3:::${S3_BUCKET}/*',
-        'arn:aws:s3:::${TF_BUCKET}',
-        'arn:aws:s3:::${TF_BUCKET}/*'
-      ]
+      'Resource': [f'arn:aws:s3:::{s3}', f'arn:aws:s3:::{s3}/*',
+                   f'arn:aws:s3:::{tf}', f'arn:aws:s3:::{tf}/*']
     },
     {
-      'Sid': 'CloudFront',
-      'Effect': 'Allow',
+      'Sid': 'CloudFront', 'Effect': 'Allow',
       'Action': ['cloudfront:CreateInvalidation'],
       'Resource': '*'
     },
     {
-      'Sid': 'Lambda',
-      'Effect': 'Allow',
-      'Action': ['lambda:UpdateFunctionCode','lambda:GetFunction','lambda:PublishVersion'],
-      'Resource': 'arn:aws:lambda:${AWS_REGION}:${AWS_ACCOUNT_ID}:function:${APP}'
+      'Sid': 'Lambda', 'Effect': 'Allow',
+      'Action': ['lambda:UpdateFunctionCode','lambda:GetFunction','lambda:InvokeFunction'],
+      'Resource': f'arn:aws:lambda:{reg}:{acc}:function:{app}'
     },
     {
-      'Sid': 'SSM',
-      'Effect': 'Allow',
+      'Sid': 'SSM', 'Effect': 'Allow',
       'Action': ['ssm:PutParameter','ssm:GetParameter'],
-      'Resource': 'arn:aws:ssm:${AWS_REGION}:${AWS_ACCOUNT_ID}:parameter${SSM_PATH}'
+      'Resource': f'arn:aws:ssm:{reg}:{acc}:parameter{ssm}'
     }
   ]
 }))
-")
+PYEOF
+)
 
 if aws iam get-user --user-name "$CI_USER" &>/dev/null; then
-  echo "      Already exists — generating new access key"
+  echo "      Already exists"
 else
   aws iam create-user --user-name "$CI_USER" \
     --tags Key=Project,Value="$APP" Key=ManagedBy,Value=bootstrap &>/dev/null
+fi
+# Ensure policy exists and is attached (idempotent)
+POLICY_ARN="arn:aws:iam::${AWS_ACCOUNT_ID}:policy/${APP}-ci-policy"
+if ! aws iam get-policy --policy-arn "$POLICY_ARN" &>/dev/null; then
   POLICY_ARN=$(aws iam create-policy \
     --policy-name "${APP}-ci-policy" \
     --policy-document "$CI_POLICY" \
     --query 'Policy.Arn' --output text)
-  aws iam attach-user-policy --user-name "$CI_USER" --policy-arn "$POLICY_ARN"
 fi
-CI_KEYS=$(aws iam create-access-key --user-name "$CI_USER")
-CI_KEY_ID=$(echo "$CI_KEYS" | python3 -c "import sys,json; print(json.load(sys.stdin)['AccessKey']['AccessKeyId'])")
-CI_SECRET=$(echo "$CI_KEYS"  | python3 -c "import sys,json; print(json.load(sys.stdin)['AccessKey']['SecretAccessKey'])")
+aws iam attach-user-policy --user-name "$CI_USER" --policy-arn "$POLICY_ARN" 2>/dev/null || true
 
-# ── 4. GitHub Secrets ─────────────────────────────────────────────────────────
+# Delete existing keys before creating
+for key_id in $(aws iam list-access-keys --user-name "$CI_USER" \
+    --query 'AccessKeyMetadata[].AccessKeyId' --output text); do
+  aws iam delete-access-key --user-name "$CI_USER" --access-key-id "$key_id"
+done
+read -r CI_KEY_ID CI_SECRET < <(
+  aws iam create-access-key --user-name "$CI_USER" \
+    --query '[AccessKey.AccessKeyId, AccessKey.SecretAccessKey]' \
+    --output text
+)
+echo "      New access key created: $CI_KEY_ID"
+
+# ── 5. GitHub Secrets ─────────────────────────────────────────────────────────
 
 echo ""
-echo "[4/4] Setting GitHub Secrets on $GITHUB_REPO..."
+echo "[5/5] Setting GitHub Secrets on $GITHUB_REPO..."
 
 _secret() {
   printf "      %s\n" "$1"
@@ -235,7 +273,9 @@ _secret "TERRAFORM_AWS_SECRET_ACCESS_KEY" "$TF_SECRET"
 _secret "DEPLOY_AWS_ACCESS_KEY_ID"        "$CI_KEY_ID"
 _secret "DEPLOY_AWS_SECRET_ACCESS_KEY"    "$CI_SECRET"
 _secret "TF_STATE_BUCKET"                 "$TF_BUCKET"
+_secret "TF_LOCK_TABLE"                   "$TF_LOCK_TABLE"
 _secret "S3_BUCKET"                       "$S3_BUCKET"
+_secret "AWS_DEFAULT_REGION"              "$AWS_REGION"
 _secret "TF_VAR_APP_NAME"                 "$APP"
 _secret "TF_VAR_ENVIRONMENT"              "$ENVIRONMENT"
 _secret "TF_VAR_CUSTOM_DOMAIN"            "$DOMAIN"
@@ -254,7 +294,7 @@ echo "All secrets are in GitHub. Next:"
 echo "  1. Copy workflows/ into your project's .github/workflows/"
 echo "  2. Copy terraform/ into your project (adjust paths if needed)"
 echo "  3. git push — devops-infra.yml will:"
-echo "       - Run terraform apply"
+echo "       - Run terraform plan then apply"
 echo "       - Add ACM validation CNAME to Cloudflare"
 echo "       - Add app CNAME to Cloudflare → CloudFront"
 echo "       - Write APP_SECRETS to SSM Parameter Store"

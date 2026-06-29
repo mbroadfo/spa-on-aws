@@ -1,6 +1,9 @@
+# api_url and lambda_function_name use try() so this file needs no edits
+# when you delete api_gateway.tf and lambda.tf for a static SPA.
+
 output "api_url" {
   description = "Lambda API Gateway base URL — set as VITE_API_URL GitHub Variable"
-  value       = aws_apigatewayv2_stage.default.invoke_url
+  value       = try(aws_apigatewayv2_stage.default.invoke_url, "")
 }
 
 output "cloudfront_distribution_id" {
@@ -23,10 +26,9 @@ output "s3_bucket" {
 }
 
 output "lambda_function_name" {
-  value = aws_lambda_function.api.function_name
+  description = "Lambda function name — set as LAMBDA_FUNCTION_NAME GitHub Variable"
+  value       = try(aws_lambda_function.api.function_name, "")
 }
-
-# ── ACM DNS validation — add to Cloudflare with acm-validate.sh ──────────────
 
 output "acm_validation_cname_name" {
   description = "CNAME record name to add to your DNS provider for ACM validation"

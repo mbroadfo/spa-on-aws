@@ -5,6 +5,7 @@ name: "DevOps: Frontend"
 #   DEPLOY_AWS_ACCESS_KEY_ID     — IAM user with S3 + CloudFront permissions
 #   DEPLOY_AWS_SECRET_ACCESS_KEY
 #   S3_BUCKET                    — S3 bucket name (matches TF_VAR_bucket_name)
+#   AWS_DEFAULT_REGION           — e.g. us-west-2
 #
 # Required GitHub Variables (auto-set by devops-infra.yml on first infra apply):
 #   VITE_API_URL       — API Gateway base URL (or external API, or leave empty)
@@ -27,7 +28,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  AWS_DEFAULT_REGION: us-west-2
+  AWS_DEFAULT_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
 
 jobs:
   deploy:
@@ -50,15 +51,26 @@ jobs:
         env:
           VITE_API_URL: ${{ vars.VITE_API_URL }}
 
-      - name: Sync to S3
+      # Sync Vite-hashed assets first — 1-year immutable cache, no --delete
+      # (old hashed filenames safe to keep; may still be referenced by cached pages)
+      - name: Sync assets to S3
+        run: |
+          aws s3 sync frontend/dist/assets/ \
+            s3://${{ secrets.S3_BUCKET }}/assets/ \
+            --cache-control "public,max-age=31536000,immutable"
+
+      # Sync everything else (HTML, icons, manifest) — no-cache, delete stale files
+      - name: Sync HTML and root files to S3
         run: |
           aws s3 sync frontend/dist/ \
             s3://${{ secrets.S3_BUCKET }}/ \
+            --exclude "assets/*" \
             --delete \
-            --cache-control "public,max-age=300"
+            --cache-control "no-cache"
 
-      - name: Invalidate CloudFront cache
+      # Only index.html needs invalidation — hashed assets never need it
+      - name: Invalidate CloudFront index
         run: |
           aws cloudfront create-invalidation \
             --distribution-id ${{ vars.CLOUDFRONT_DIST_ID }} \
-            --paths "/*"
+            --paths "/index.html"

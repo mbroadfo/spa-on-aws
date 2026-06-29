@@ -1,0 +1,2 @@
+# Add your Lambda dependencies here.
+# boto3 is provided by the Lambda runtime — do not include it.
