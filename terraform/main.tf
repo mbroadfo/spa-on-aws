@@ -1,15 +1,22 @@
 terraform {
-  required_version = ">= 1.6"
+  required_version = ">= 1.10"
   required_providers {
     aws = {
       source  = "hashicorp/aws"
       version = "~> 5.0"
     }
+    archive = {
+      source  = "hashicorp/archive"
+      version = "~> 2.0"
+    }
   }
 
-  # Remote state — bootstrap.sh creates the bucket + DynamoDB lock table before first apply.
-  # Partial backend config: all values passed at init time by devops-infra.yml.
-  backend "s3" {}
+  # Remote state — bootstrap.sh creates the bucket before first apply.
+  # Partial backend config: bucket/key/region passed at init time by devops-infra.yml.
+  # use_lockfile enables native S3 state locking (Terraform >= 1.10, no DynamoDB needed).
+  backend "s3" {
+    use_lockfile = true
+  }
 }
 
 provider "aws" {

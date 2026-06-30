@@ -1,5 +1,5 @@
 resource "aws_s3_bucket" "spa" {
-  bucket = var.bucket_name
+  bucket = "${var.app_name}-assets"
   tags   = local.tags
 }
 

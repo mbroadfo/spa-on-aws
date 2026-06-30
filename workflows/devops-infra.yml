@@ -1,17 +1,17 @@
 name: "DevOps: Infrastructure"
-# Runs Terraform, then fully automates:
-#   - ACM certificate DNS validation via Cloudflare API
-#   - App CNAME record in Cloudflare → CloudFront
-#   - GitHub Variables (VITE_API_URL, CLOUDFRONT_DIST_ID, LAMBDA_FUNCTION_NAME)
-#   - Runtime secrets written to SSM Parameter Store
+# Runs Terraform plan + apply, then in parallel:
+#   - Sets ACM certificate DNS validation records in Cloudflare
+#   - Adds app CNAME in Cloudflare → CloudFront
+#   - Sets GitHub Variables (VITE_API_URL, CLOUDFRONT_DIST_ID, LAMBDA_FUNCTION_NAME, S3_BUCKET)
+#   - Writes APP_SECRETS to SSM Parameter Store
 #
-# After bootstrap.sh runs once, this workflow is the only thing you ever trigger
-# for infrastructure changes. Push to frontend/** or backend/** use their own workflows.
+# Triggers only on terraform/** — frontend and backend use separate workflows.
+# S3 bucket name is derived by Terraform from app_name; no S3_BUCKET secret needed.
 #
 # Required GitHub Secrets (all set by bootstrap.sh):
 #   TERRAFORM_AWS_ACCESS_KEY_ID / TERRAFORM_AWS_SECRET_ACCESS_KEY
 #   DEPLOY_AWS_ACCESS_KEY_ID / DEPLOY_AWS_SECRET_ACCESS_KEY
-#   TF_STATE_BUCKET, TF_LOCK_TABLE, S3_BUCKET, AWS_DEFAULT_REGION
+#   TF_STATE_BUCKET
 #   TF_VAR_APP_NAME, TF_VAR_ENVIRONMENT, TF_VAR_CUSTOM_DOMAIN, TF_VAR_SSM_SECRET_PATH
 #   APP_SECRETS
 #   CLOUDFLARE_ZONE_ID, CLOUDFLARE_API_TOKEN
@@ -29,7 +29,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  AWS_DEFAULT_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
+  AWS_DEFAULT_REGION: us-west-2
 
 jobs:
   infra:
@@ -39,6 +39,7 @@ jobs:
       cf_dist_id:           ${{ steps.out.outputs.cf_dist_id }}
       cf_domain:            ${{ steps.out.outputs.cf_domain }}
       lambda_function_name: ${{ steps.out.outputs.lambda_function_name }}
+      s3_bucket:            ${{ steps.out.outputs.s3_bucket }}
       acm_cname_name:       ${{ steps.out.outputs.acm_cname_name }}
       acm_cname_value:      ${{ steps.out.outputs.acm_cname_value }}
     env:
@@ -47,19 +48,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Build Lambda zip only if backend/ exists — skip for static SPA
-      - name: Build Lambda package
-        run: |
-          if [ -d backend ] && [ -f backend/handler.py ]; then
-            pip install -r backend/requirements.txt -t backend/package/ -q
-            cp backend/handler.py backend/package/
-            (cd backend/package && zip -r ../lambda.zip . -x "*.pyc" -x "*__pycache__*")
-            rm -rf backend/package/
-          fi
-
       - uses: hashicorp/setup-terraform@v3
         with:
-          terraform_version: "~1.9"
+          terraform_version: "~1.10"
           terraform_wrapper: false
 
       - name: Terraform Init
@@ -68,41 +59,32 @@ jobs:
           terraform init -reconfigure -input=false \
             -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
             -backend-config="key=${{ secrets.TF_VAR_APP_NAME }}/terraform.tfstate" \
-            -backend-config="region=${{ env.AWS_DEFAULT_REGION }}" \
-            -backend-config="dynamodb_table=${{ secrets.TF_LOCK_TABLE }}"
+            -backend-config="region=${{ env.AWS_DEFAULT_REGION }}"
 
       - name: Terraform Plan
         working-directory: terraform
         env:
           TF_VAR_app_name:        ${{ secrets.TF_VAR_APP_NAME }}
           TF_VAR_environment:     ${{ secrets.TF_VAR_ENVIRONMENT }}
-          TF_VAR_aws_region:      ${{ secrets.AWS_DEFAULT_REGION }}
-          TF_VAR_bucket_name:     ${{ secrets.S3_BUCKET }}
           TF_VAR_custom_domain:   ${{ secrets.TF_VAR_CUSTOM_DOMAIN }}
           TF_VAR_ssm_secret_path: ${{ secrets.TF_VAR_SSM_SECRET_PATH }}
-        run: terraform plan -input=false
+        run: terraform plan -out=tfplan
 
       - name: Terraform Apply
         working-directory: terraform
-        env:
-          TF_VAR_app_name:        ${{ secrets.TF_VAR_APP_NAME }}
-          TF_VAR_environment:     ${{ secrets.TF_VAR_ENVIRONMENT }}
-          TF_VAR_aws_region:      ${{ secrets.AWS_DEFAULT_REGION }}
-          TF_VAR_bucket_name:     ${{ secrets.S3_BUCKET }}
-          TF_VAR_custom_domain:   ${{ secrets.TF_VAR_CUSTOM_DOMAIN }}
-          TF_VAR_ssm_secret_path: ${{ secrets.TF_VAR_SSM_SECRET_PATH }}
-        run: terraform apply -auto-approve -input=false
+        run: terraform apply tfplan
 
       - name: Capture outputs
         id: out
         working-directory: terraform
         run: |
-          echo "api_url=$(terraform output -raw api_url 2>/dev/null || echo '')"                           >> "$GITHUB_OUTPUT"
-          echo "cf_dist_id=$(terraform output -raw cloudfront_distribution_id)"                            >> "$GITHUB_OUTPUT"
-          echo "cf_domain=$(terraform output -raw cloudfront_domain | sed 's|https://||')"                 >> "$GITHUB_OUTPUT"
-          echo "lambda_function_name=$(terraform output -raw lambda_function_name 2>/dev/null || echo '')" >> "$GITHUB_OUTPUT"
-          echo "acm_cname_name=$(terraform output -raw acm_validation_cname_name)"                         >> "$GITHUB_OUTPUT"
-          echo "acm_cname_value=$(terraform output -raw acm_validation_cname_value)"                       >> "$GITHUB_OUTPUT"
+          echo "api_url=$(terraform output -raw api_url 2>/dev/null || echo '')"                            >> "$GITHUB_OUTPUT"
+          echo "cf_dist_id=$(terraform output -raw cloudfront_distribution_id)"                             >> "$GITHUB_OUTPUT"
+          echo "cf_domain=$(terraform output -raw cloudfront_domain)"                                       >> "$GITHUB_OUTPUT"
+          echo "lambda_function_name=$(terraform output -raw lambda_function_name 2>/dev/null || echo '')"  >> "$GITHUB_OUTPUT"
+          echo "s3_bucket=$(terraform output -raw s3_bucket_name)"                                          >> "$GITHUB_OUTPUT"
+          echo "acm_cname_name=$(terraform output -raw acm_validation_cname_name)"                          >> "$GITHUB_OUTPUT"
+          echo "acm_cname_value=$(terraform output -raw acm_validation_cname_value)"                        >> "$GITHUB_OUTPUT"
 
   dns:
     runs-on: ubuntu-latest
@@ -124,7 +106,7 @@ jobs:
             -d "{\"type\":\"CNAME\",\"name\":\"${NAME}\",\"content\":\"${VAL}\",\"ttl\":60,\"proxied\":false}")
           SUCCESS=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('success',False))")
           if [[ "$SUCCESS" == "True" ]]; then
-            echo "ACM validation CNAME added — certificate will validate within ~5 minutes"
+            echo "ACM validation CNAME added — certificate validates in ~5 minutes"
           else
             ERRORS=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('errors',[]))")
             if echo "$ERRORS" | grep -qi "already exists"; then
@@ -149,7 +131,7 @@ jobs:
             -d "{\"type\":\"CNAME\",\"name\":\"${SUBDOMAIN}\",\"content\":\"${CF_DOMAIN}\",\"ttl\":1,\"proxied\":false,\"comment\":\"spa-on-aws\"}")
           SUCCESS=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('success',False))")
           if [[ "$SUCCESS" == "True" ]]; then
-            echo "App CNAME added: $CUSTOM_DOMAIN → $CF_DOMAIN"
+            echo "App CNAME: $CUSTOM_DOMAIN → $CF_DOMAIN"
             echo "Live at: https://$CUSTOM_DOMAIN (once ACM validates)"
           else
             ERRORS=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('errors',[]))")
@@ -172,7 +154,7 @@ jobs:
           gh variable set VITE_API_URL         --repo "$REPO" --body "${{ needs.infra.outputs.api_url }}"
           gh variable set CLOUDFRONT_DIST_ID   --repo "$REPO" --body "${{ needs.infra.outputs.cf_dist_id }}"
           gh variable set LAMBDA_FUNCTION_NAME --repo "$REPO" --body "${{ needs.infra.outputs.lambda_function_name }}"
-          echo "GitHub Variables updated"
+          gh variable set S3_BUCKET            --repo "$REPO" --body "${{ needs.infra.outputs.s3_bucket }}"
 
   secrets:
     runs-on: ubuntu-latest
@@ -180,7 +162,7 @@ jobs:
     env:
       AWS_ACCESS_KEY_ID:     ${{ secrets.DEPLOY_AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.DEPLOY_AWS_SECRET_ACCESS_KEY }}
-      AWS_DEFAULT_REGION:    ${{ secrets.AWS_DEFAULT_REGION }}
+      AWS_DEFAULT_REGION:    us-west-2
     steps:
       - name: Write APP_SECRETS to SSM Parameter Store
         env:

@@ -1,4 +1,14 @@
 # Optional — delete this file (and api_gateway.tf) if your SPA has no backend API.
+# Also remove the archive provider from main.tf if you do.
+
+# Zips backend/handler.py at plan time — no pre-built artifact needed.
+# Terraform provisions the Lambda function on first deploy with this stub.
+# After first deploy, devops-backend.yml owns all code via update-function-code.
+data "archive_file" "lambda_stub" {
+  type        = "zip"
+  source_file = "${path.root}/../backend/handler.py"
+  output_path = "${path.module}/lambda_stub.zip"
+}
 
 data "aws_iam_policy_document" "lambda_assume" {
   statement {
@@ -21,7 +31,6 @@ resource "aws_iam_role_policy_attachment" "lambda_logs" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
-# Grants Lambda permission to read its secrets from SSM Parameter Store
 resource "aws_iam_role_policy" "lambda_ssm" {
   name = "${local.app}-ssm-read"
   role = aws_iam_role.lambda.id
@@ -52,21 +61,25 @@ resource "aws_cloudwatch_log_group" "lambda" {
 }
 
 resource "aws_lambda_function" "api" {
-  filename         = "${path.module}/${var.lambda_zip_path}"
+  filename         = data.archive_file.lambda_stub.output_path
   function_name    = local.app
   role             = aws_iam_role.lambda.arn
   handler          = var.lambda_handler
   runtime          = var.lambda_runtime
   timeout          = var.lambda_timeout
   memory_size      = var.lambda_memory_mb
-  # try() allows terraform plan before the zip is built locally.
-  # CI always builds the zip before terraform init, so apply never sees null.
-  source_code_hash = try(filebase64sha256("${path.module}/${var.lambda_zip_path}"), null)
+  source_code_hash = data.archive_file.lambda_stub.output_base64sha256
 
   environment {
     variables = {
       SSM_SECRET_PATH = var.ssm_secret_path
     }
+  }
+
+  # Terraform creates the function once with the stub.
+  # Ignore code changes — devops-backend.yml handles all subsequent deploys.
+  lifecycle {
+    ignore_changes = [filename, source_code_hash]
   }
 
   depends_on = [

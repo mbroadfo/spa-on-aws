@@ -27,7 +27,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  AWS_DEFAULT_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
+  AWS_DEFAULT_REGION: us-west-2
 
 jobs:
   deploy:

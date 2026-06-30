@@ -1,0 +1,4 @@
+.terraform/
+tfplan
+lambda_stub.zip
+crash.log
