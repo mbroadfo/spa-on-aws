@@ -1,24 +1,22 @@
 name: "DevOps: Frontend"
 # Builds the React/Vite SPA and deploys to S3 + CloudFront.
 #
-# Required GitHub Secrets:
-#   DEPLOY_AWS_ACCESS_KEY_ID     — IAM user with S3 + CloudFront permissions
-#   DEPLOY_AWS_SECRET_ACCESS_KEY
-#   S3_BUCKET                    — S3 bucket name (matches TF_VAR_bucket_name)
-#   AWS_DEFAULT_REGION           — e.g. us-west-2
+# Auth: GitHub OIDC → assumes the {app}-ci role. No AWS keys in Secrets.
 #
-# Required GitHub Variables (auto-set by devops-infra.yml on first infra apply):
-#   VITE_API_URL       — API Gateway base URL (or external API, or leave empty)
-#   CLOUDFRONT_DIST_ID — CloudFront distribution ID
+# Required GitHub Variables:
+#   AWS_ACCOUNT_ID, TF_VAR_APP_NAME (set by bootstrap.ps1)
+#   S3_BUCKET, CLOUDFRONT_DIST_ID, VITE_API_URL (auto-set by devops-infra.yml)
 #
 # Customize:
-#   - Change `paths` to match your frontend directory
-#   - Change `working-directory` in build steps to match
+#   - Change `paths` and `working-directory` to match your frontend directory
 #   - Add extra `env:` build args if your app needs more VITE_* variables
+#   - If part of the bucket is owned outside this workflow (e.g. a data/
+#     prefix synced by another pipeline), add `--exclude "data/*"` to the
+#     --delete sync below so deploys can't remove it
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
     paths:
       - 'frontend/**'
   workflow_dispatch:
@@ -30,14 +28,20 @@ concurrency:
 env:
   AWS_DEFAULT_REGION: us-west-2
 
+permissions:
+  id-token: write   # OIDC token for AWS role assumption
+  contents: read
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    env:
-      AWS_ACCESS_KEY_ID:     ${{ secrets.DEPLOY_AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.DEPLOY_AWS_SECRET_ACCESS_KEY }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/${{ vars.TF_VAR_APP_NAME }}-ci
+          aws-region: us-west-2
 
       - uses: actions/setup-node@v4
         with:

@@ -2,14 +2,12 @@ name: "DevOps: Backend"
 # Packages and deploys the Python Lambda function.
 # Delete this workflow if your SPA has no backend API.
 #
-# Required GitHub Secrets:
-#   DEPLOY_AWS_ACCESS_KEY_ID     — IAM user with Lambda update permissions
-#   DEPLOY_AWS_SECRET_ACCESS_KEY
-#   AWS_DEFAULT_REGION           — e.g. us-west-2
+# Auth: GitHub OIDC → assumes the {app}-ci role. No AWS keys in Secrets.
 #
-# The Lambda function name is read from TF outputs and stored as a GitHub
-# Variable LAMBDA_FUNCTION_NAME by devops-infra.yml. If you haven't run
-# infra yet, set it manually in repo Settings → Variables.
+# Required GitHub Variables:
+#   AWS_ACCOUNT_ID, TF_VAR_APP_NAME (set by bootstrap.ps1)
+#   LAMBDA_FUNCTION_NAME (auto-set by devops-infra.yml — if you haven't run
+#   infra yet, set it manually in repo Settings → Variables)
 #
 # Customize:
 #   - Change `paths` to match your backend directory
@@ -17,7 +15,7 @@ name: "DevOps: Backend"
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
     paths:
       - 'backend/**'
   workflow_dispatch:
@@ -29,14 +27,20 @@ concurrency:
 env:
   AWS_DEFAULT_REGION: us-west-2
 
+permissions:
+  id-token: write   # OIDC token for AWS role assumption
+  contents: read
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    env:
-      AWS_ACCESS_KEY_ID:     ${{ secrets.DEPLOY_AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.DEPLOY_AWS_SECRET_ACCESS_KEY }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/${{ vars.TF_VAR_APP_NAME }}-ci
+          aws-region: us-west-2
 
       - name: Build Lambda package
         working-directory: backend
