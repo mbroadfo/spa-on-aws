@@ -31,12 +31,4 @@ output "lambda_function_name" {
   value       = try(aws_lambda_function.api.function_name, "")
 }
 
-output "acm_validation_cname_name" {
-  description = "CNAME record name to add to your DNS provider for ACM validation"
-  value       = tolist(aws_acm_certificate.spa.domain_validation_options)[0].resource_record_name
-}
 
-output "acm_validation_cname_value" {
-  description = "CNAME record value to add to your DNS provider for ACM validation"
-  value       = tolist(aws_acm_certificate.spa.domain_validation_options)[0].resource_record_value
-}
